@@ -1,3 +1,3 @@
 @echo off
-set PATH=C:\Users\Admin\AppData\Local\node24\node-v24.23.0-win-x64;%PATH%
-node --disable-warning=ExperimentalWarning "C:\Users\Admin\.agent-autoloop\app\bin\agent-autoloop.ts" %*
+rem agent-autoloop hub CLI. Examples: start-hub.cmd status / start-hub.cmd check / start-hub.cmd service install
+node --disable-warning=ExperimentalWarning "%USERPROFILE%\.agent-autoloop\app\bin\agent-autoloop.ts" %*

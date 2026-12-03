@@ -1,9 +1,13 @@
-# 运行时日志（含同事 open_id，不提交）
-*.log
+# 本机运行配置（由 setup.ps1 生成，包含本机路径，不进 Git）
+config.json
+
+# 运行数据：项目清单、成员白名单、Agent 会话、监听日志（含 open_id，不进 Git）
+data/
 
 # 编译与临时产物
 build/
 node_modules/
+*.log
 *.tmp
 
 # 系统文件

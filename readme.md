@@ -1,231 +1,347 @@
 # 飞书固件自动化开发系统（F2-BOT）
 
-一套跑在本机上的轻量级自动化闭环：**同事在飞书给 `F2-BOT` 发一句修改需求 → 本地自动调度 Cursor CLI 修改代码、Git 提交（带提需求人溯源）、交叉编译 → 自动把改动报告与 `.hex`/`.bin` 固件回传到飞书对话**。
+在飞书里给机器人发一句修改需求，本机的 Cursor CLI 就会自动修改代码、Git 提交（带上提需求人）、交叉编译，然后把改动说明和 `.hex` / `.bin` 固件文件发回飞书对话。
 
-核心设计原则：**协议层常驻（零 Token），模型按需唤醒（干完即退）**。
+- **作者**：庄钊桦
+- **协议**：[MIT License](LICENSE)
+- **运行环境**：Windows 10 / 11，本机运行（不需要公网服务器）
+
+核心设计：**协议层常驻、零 Token；模型按需唤醒，干完即退。** 飞书监听和任务调度全是本地轻量进程，只有真正有需求时才启动 Cursor CLI。
 
 ---
 
-## 一、技术路线与整体架构
+## 目录
+
+1. [系统架构](#一系统架构)
+2. [功能概览](#二功能概览)
+3. [环境要求](#三环境要求)
+4. [快速开始（推荐）](#四快速开始推荐)
+5. [飞书开放平台配置](#五飞书开放平台配置)
+6. [日常使用](#六日常使用)
+7. [项目配置说明](#七项目配置说明)
+8. [成员权限与审批](#八成员权限与审批)
+9. [目录结构与配置文件](#九目录结构与配置文件)
+10. [运维与排障](#十运维与排障)
+11. [安全说明与已知限制](#十一安全说明与已知限制)
+12. [第三方组件与许可证](#十二第三方组件与许可证)
+
+---
+
+## 一、系统架构
 
 ```text
 同事在飞书私聊 F2-BOT 发需求
         │
         ▼
-[1] 飞书长连接 + feishu-bridge.mjs     （常驻，零 Token，无需公网服务器）
-    ├─ 白名单校验（未授权自动进入待审批并回复提示）
-    ├─ 意图识别与项目路由（动态读取 projects.json）
-    └─ 按项目串行排队（同项目修改中则自动排队并通知；跨项目可并行）
-        │  POST http://127.0.0.1:3350/v1/events
+[1] bridge/feishu-bridge.mjs          飞书长连接（lark-cli，常驻，零 Token）
+    ├─ 白名单：未授权者进入待审批，不处理
+    ├─ 意图判断：ping / 闲聊 / 修改需求
+    ├─ 项目路由：按项目名或别名匹配
+    └─ 串行队列：同项目修改中则排队并通知；不同项目互不阻塞
+        │  HTTP 127.0.0.1:3350 /v1/events
         ▼
-[2] agent-autoloop 调度中台             （常驻，零 Token，SQLite 事件溯源）
-    ├─ 按 rules.json 匹配项目规则与仓库 cwd
-    └─ 指令数据分离：需求原文、项目补充说明、提需求人写入 AGENT_AUTOLOOP_CONTEXT
+[2] agent-autoloop 中台               调度引擎（常驻，零 Token，SQLite 事件日志）
+    ├─ lib/hub-sync.mjs 把 data/projects.json 同步为 rules.json 规则
+    └─ 通过环境变量 AGENT_AUTOLOOP_CONTEXT 把需求资料交给 Agent（指令与数据分离）
         │
         ▼
-[3] run-cursor-agent.mjs + Cursor CLI   （按需启动，干完退出，此时才消耗 Token）
-    ├─ 自动定位最新版 Cursor CLI
-    ├─ 按项目复用专属会话（sessions.json + --resume <chatId>）
-    └─ 改代码 → git commit (带提需求人) → 编译 → lark-cli 回传报告与 hex/bin
+[3] agent/run-cursor-agent.mjs        Cursor CLI 包装（按需启动，干完退出）
+    ├─ 自动找到本机最新版 Cursor CLI
+    ├─ 每个项目一个专属会话（data/sessions.json，--resume 续聊，省 Token）
+    └─ 改代码 → git commit（带提需求人）→ 编译 → lark-cli 回传报告与 hex/bin
         │
         ▼
-[4] project-manager.mjs 网页控制台      （http://127.0.0.1:3456）
-    └─ 一键启停监听、实时日志、成员权限审批、项目增删改、Git 克隆/绑定、重置会话
+[4] console/server.mjs                本地控制台 http://127.0.0.1:3456
+    └─ 启停监听、看日志、管理项目与 Git、审批成员、重置会话
 ```
 
-### 各层技术栈
-
-| 模块 | 文件 / 服务 | 技术实现 | 是否常驻 | 消耗 Token |
+| 组件 | 位置 | 技术 | 常驻 | 消耗 Token |
 |---|---|---|---|---|
-| 消息接入与排队 | `feishu-bridge.mjs` + `lark-cli` | 飞书 WebSocket 长连接 + Node.js 24 | 是 | 否 |
-| 任务调度中台 | `agent-autoloop` (`127.0.0.1:3350`) | 事件驱动调度引擎 + SQLite | 是 | 否 |
-| 会话包装与执行 | `run-cursor-agent.mjs` + Cursor CLI | `agent create-chat` / `agent -p --resume` | 否（按需） | 是 |
-| 本地网页控制台 | `project-manager.mjs` (`127.0.0.1:3456`) | Node.js 原生 HTTP + 单页 HTML | 按需 | 否 |
+| 飞书监听与排队 | `bridge/` | Node.js 24 + lark-cli WebSocket 长连接 | 是（由控制台启停） | 否 |
+| 调度中台 | `~/.agent-autoloop/app`（源码在 `agent-autoloop/`） | agent-autoloop（MIT） | 是 | 否 |
+| Agent 包装 | `agent/` | Node.js 调用 `agent -p --resume` | 否 | 仅运行时 |
+| 控制台 | `console/` | Node.js 原生 HTTP + 单页 HTML | 是（手动启动） | 否 |
 
 ---
 
-## 二、核心功能特性
+## 二、功能概览
 
-1. **按项目保持专属 Agent 会话**
-   - 每个项目首次执行时自动创建独立 `chatId` 并存入 `~/.agent-autoloop/sessions.json`，后续需求全部 `--resume` 复用上下文，减少重复读代码的 Token 消耗。
-   - 不同项目会话完全隔离；可在控制台随时点击「重置会话」开启全新上下文。
-2. **同项目串行排队，跨项目并行**
-   - 同一项目正在修改/编译时，新来的需求会自动进入等待队列，飞书立刻回复提示「前方还有 N 条在排队」；上一条编译回传完成后自动接力开始并再次通知。
-   - 不同项目之间互不阻塞，支持同时并行处理（默认 `maxActive: 4`）。
-3. **成员自助申请与控制台审批**
-   - 陌生同事首次给 `F2-BOT` 发消息时，机器人自动回复提示并提交申请到控制台的「待审批申请」列表。
-   - 管理员在控制台填写同事姓名/备注并点「通过」，系统自动将其加入白名单，并由机器人发飞书消息通知对方已开通。
-4. **Git 提交自动溯源**
-   - 每次提交信息均自动记录提需求人姓名和 `open_id`，格式为：`<需求概括> (by 姓名 / open_id)`，方便后续通过 `git log` 追溯改动来源。
-5. **简化项目配置与 Git 一键操作**
-   - 编译方式（Keil / GCC / CMake）、脚本路径、产物路径、代码线索统一填在「项目补充说明」文本框中，AI 首次执行时自动读取。
-   - 支持在网页里直接对新项目执行 **「克隆到本机路径」** 或 **「绑定为本地 origin」**。
+- **飞书直接提需求**：给机器人发「把项目A屏幕主页顶部日期默认改成2026年」即可。
+- **专属会话**：每个项目保留一个 Cursor CLI 会话，后续需求接着上下文做，不用每次重读代码。会话过长时可在控制台「重置会话」。
+- **同项目排队，跨项目并行**：同一项目正在修改时，新需求自动排队，飞书立即回复排队位置，前一条完成后自动接着处理并再次通知。
+- **成员审批**：陌生同事首次发消息会进入待审批，管理员在控制台填写姓名后点「通过」，对方会收到飞书通知。
+- **Git 溯源**：每次提交信息格式为 `<需求概括> (by 姓名 / open_id)`，`git log` 就能看出是谁提的需求。
+- **固件回传**：改动报告（改了哪个文件、哪一行、BEFORE → AFTER、diff 摘要、编译结果）和 `.hex` / `.bin` 直接发回飞书。
+- **控制台一站式管理**：启停监听、查看实时日志、增删改项目、克隆 / 绑定 Git 仓库、审批成员、重置会话。项目与规则保存后即时生效，无需重启监听。
 
 ---
 
-## 三、从零搭建部署指南（全新电脑照做）
+## 三、环境要求
 
-如果要在一台新 Windows 电脑上从头部署整套系统，按以下 6 步依次完成即可：
+| 项目 | 要求 | 说明 |
+|---|---|---|
+| 操作系统 | Windows 10 / 11 | 脚本与路径按 Windows 编写 |
+| Node.js | 24 及以上 | 官网下载 https://nodejs.org/ |
+| Git | 任意较新版本 | Git for Windows |
+| Cursor 账号 | 有效的 Cursor 订阅 | 用于 Cursor CLI 登录，模型用量计入该账号 |
+| 飞书应用 | 企业自建应用，开启机器人能力 | 见第五节 |
+| 编译工具链 | 按项目而定 | CMake / GCC / Keil 等，需在命令行能完成编译 |
 
-### 第 1 步：准备基础环境
-1. **Git**：安装 Git for Windows，确保终端能运行 `git --version`。
-2. **嵌入式编译工具链**：按你的项目需求安装对应工具链（如 `cmake` + `ninja` + `arm-none-eabi-gcc`，或 Keil MDK 等），并确认在命令行能直接编译通过。
-3. **Node.js 24+**：`agent-autoloop` 要求 Node 24 及以上版本。若系统自带版本较低，可下载官方便携版 zip（如 `node-v24.23.0-win-x64.zip`）解压到：
-   ```text
-   C:\Users\<用户名>\AppData\Local\node24\node-v24.23.0-win-x64
-   ```
+---
 
-### 第 2 步：安装并登录 Cursor CLI
-1. 打开 PowerShell 执行官方安装脚本：
-   ```powershell
-   irm 'https://cursor.com/install?win32=true' | iex
-   ```
-2. 重开终端验证安装并登录 Cursor 账号：
-   ```powershell
-   agent --version
-   agent login
-   agent status
-   ```
-   确认 `agent status` 显示已登录即可。
+## 四、快速开始（推荐）
 
-### 第 3 步：在飞书开放平台创建机器人（如 `F2-BOT`）
-1. 登录 [飞书开放平台](https://open.feishu.cn/)，创建一个**企业自建应用**。
-2. **添加应用能力**：开启 **机器人**。
-3. **开通权限管理**（应用身份权限）：
-   - `im:message.p2p_msg:readonly`（读取用户发给机器人的单聊消息）
-   - `im:message:send_as_bot`（以应用的身份发消息）
-   - `im:resource`（上传图片/文件，用于回传 `.hex`/`.bin`）
-   - `contact:user.basic_profile:readonly`（可选，获取基本通讯录信息）
-4. **凭证与基础信息**：复制保存应用的 **App ID** 和 **App Secret**。
-5. **版本管理与发布**：创建版本并发布（后续若要让同事使用，在「可用范围」里把对应同事加进去）。
-   > 注：「事件与回调 → 使用长连接接收事件」需在第 6 步启动本地监听后再到飞书后台勾选保存，并添加事件 **`接收消息 v2.0`（`im.message.receive_v1`）**，保存后再次发布版本。
+在一台新电脑上，按下面步骤做，**大部分安装和检查由 `setup.ps1` 完成**。
 
-### 第 4 步：配置 `lark-cli` 绑定机器人
-确保本机已安装 `@larksuite/cli`（`lark-cli`），然后用上一步拿到的 App ID 和 App Secret 绑定：
+### 第 1 步：获取代码
+
 ```powershell
-"<你的AppSecret>" | lark-cli config init --app-id "<你的AppID>" --app-secret-stdin --brand feishu
-lark-cli auth status
+git clone https://github.com/drawym/AI-BOT.git E:\work\AI-BOT
+cd E:\work\AI-BOT
 ```
-看到 `bot` 身份状态为 `ready` 即绑定成功。
 
-### 第 5 步：安装并启动 `agent-autoloop` 调度中台
-1. 本仓库已自带 `agent-autoloop` 离线源码（位于 `E:\work\AI-BOT\agent-autoloop\agent-autoloop-main`），**无需再去网上拉取**，直接将其复制到 `C:\Users\<用户名>\.agent-autoloop\app` 即可：
-   ```powershell
-   New-Item -ItemType Directory -Path "$env:USERPROFILE\.agent-autoloop" -Force | Out-Null
-   Copy-Item -Recurse -Force "E:\work\AI-BOT\agent-autoloop\agent-autoloop-main" "$env:USERPROFILE\.agent-autoloop\app"
-   ```
-2. 初始化中台并安装为常驻服务（将 `command` 指向 `run-cursor-agent.mjs`）：
-   ```powershell
-   $env:PATH = "C:\Users\Admin\AppData\Local\node24\node-v24.23.0-win-x64;$env:PATH"
-   node --disable-warning=ExperimentalWarning "$env:USERPROFILE\.agent-autoloop\app\bin\agent-autoloop.ts" init `
-     --command 'C:\Users\Admin\AppData\Local\node24\node-v24.23.0-win-x64\node.exe E:\work\AI-BOT\run-cursor-agent.mjs {prompt}' `
-     --no-service --port 3350
-   .\start-hub.cmd service install
-   ```
-3. 如需跨项目并行，在 `C:\Users\<用户名>\.agent-autoloop\rules.json` 的 `agents.agent` 中添加 `"maxActive": 4`，运行 `.\start-hub.cmd check` 确认规则无误。
+> 路径请尽量不要包含空格，中台的启动命令依赖这一点。
 
-### 第 6 步：启动控制台并完成首次联调
-1. 双击 `E:\work\AI-BOT\start-project-manager.cmd`，浏览器打开 `http://127.0.0.1:3456`。
-2. 确认「调度中台」显示 **在线**，点击 **「启动监听」**。
-3. 回到飞书开放平台 → **事件与回调**，选择 **使用长连接接收事件**，添加 `im.message.receive_v1` 并发布版本。
-4. 在飞书里给 `F2-BOT` 发一条 `ping`：
-   - 首次发消息会触发待审批，在控制台「成员权限与审批」里填上自己的名字点 **「通过」**；
-   - 再发 `ping`，收到「桥接正常，消息已收到」即全链路打通。
+### 第 2 步：完成飞书应用配置
 
----
+先在飞书开放平台创建并发布应用（见第五节）。准备好应用的 **App ID** 和 **App Secret**。
 
-## 四、日常操作指南
+### 第 3 步：运行安装检查脚本
 
-### 1. 启动控制台与监听服务
-1. 双击 `E:\work\AI-BOT\start-project-manager.cmd`（确保 `agent-autoloop` 服务已在后台运行）。
-2. 浏览器打开：`http://127.0.0.1:3456`。
-3. 确认「调度中台 (agent-autoloop)」显示 **在线**，点击 **「启动监听」**，等待「飞书消息监听」变为 **运行中**。
+在仓库目录下打开 PowerShell：
 
-### 2. 新增或编辑项目
-1. 在控制台底部「新增 / 编辑项目」表单填写：
-   - **项目标识**：小写字母/数字/短横线（如 `a`、`stm32-ui`）
-   - **项目名称 / 别名**：飞书里用于识别项目的关键词
-   - **本机路径**：本地代码仓库根目录
-   - **Git 链接（可选）**：若是新仓库可先点「克隆到本机路径」；若已有本地目录可点「绑定为本地 origin」
-   - **项目补充说明（可选）**：写明工具链（Keil/GCC/CMake）、编译脚本或命令、`.hex`/`.bin` 产物路径、代码目录线索及禁止事项（如禁止烧录）
-2. 点击 **「保存项目并生成规则」**，配置自动写入 `projects.json` 与 `rules.json`，**即时生效，无需重启监听**。
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+```
 
-### 3. 审批新同事使用权限
-1. 在飞书开放平台将 `F2-BOT` 的「应用可用范围」包含对应同事。
-2. 让同事给 `F2-BOT` 随便发一条消息（如 `ping`）。
-3. 打开控制台「成员权限与审批」→「待审批申请」，在「备注姓名」处填上同事名字，点击 **「通过」**。
-4. 同事收到飞书通过通知后即可开始发需求。
+脚本会依次检查并处理：
 
-### 4. 在飞书发需求
-- 发送 `ping`：测试机器人连接是否正常。
-- 发送修改需求（包含项目名或别名 + 修改动作），例如：
-  > `帮我修改一下项目A里面，主页时间默认值改成2026年`
-- 机器人会先回「已收到」，完成后自动发回 **改动说明** + **`.hex` / `.bin` 固件文件**。
+1. Node.js 版本（不满足会提示你先安装）
+2. Git
+3. Cursor CLI：未安装则自动执行官方安装脚本，然后询问是否已登录（选 `n` 会直接执行 `agent login`）
+4. lark-cli：未安装则通过 npm 全局安装；然后要求输入 App ID 和 App Secret 完成绑定
+5. agent-autoloop 中台：复制到 `~/.agent-autoloop/app`，初始化并注册后台服务
+6. 生成本仓库的 `config.json` 与 `data/` 数据目录
+
+最后显示 `环境检查全部通过` 即可。想只检查不修改，加 `-CheckOnly` 参数：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1 -CheckOnly
+```
+
+> **如果你的 lark-cli 不在 npm 全局目录里**（例如来自其他工具自带的副本），在 `config.json` 的 `larkRunJs` 字段填写它的 `scripts\run.js` 完整路径即可，脚本会优先使用这里的路径。
+
+### 第 4 步：启动控制台并开启监听
+
+1. 双击 `start-console.cmd`，保持窗口打开。
+2. 浏览器访问 `http://127.0.0.1:3456`。
+3. 确认「调度中台」显示 **在线**。
+4. 点击 **「启动监听」**，等待「飞书消息监听」变为 **运行中**。
+
+### 第 5 步：完成首次联调
+
+1. 用你自己的飞书账号给机器人发一条 `ping`。
+2. 机器人会回复「尚未开通权限」并提交申请，控制台「待审批申请」里会出现你。
+3. 在控制台填写你的名字，点击 **「通过」**。
+4. 再发一条 `ping`，收到「桥接正常，消息已收到」即配置完成。
+
+### 第 6 步：添加项目并试一次需求
+
+在控制台底部「新增 / 编辑项目」中填写项目信息（见第七节），保存后即可在飞书里发修改需求。
 
 ---
 
-## 五、文件与配置清单
+## 五、飞书开放平台配置
 
-### 程序目录：`E:\work\AI-BOT\`
-| 文件 | 说明 |
+以下步骤在 [飞书开放平台](https://open.feishu.cn/) 完成（企业自建应用）。
+
+1. **创建应用**：「创建企业自建应用」，记下 **App ID** 与 **App Secret**（「凭证与基础信息」页面）。
+2. **添加应用能力**：开启 **机器人**。
+3. **开通权限**（「权限管理」中搜索并开通，名称以平台显示为准）：
+   - 读取用户发给机器人的单聊消息（`im:message.p2p_msg:readonly`）
+   - 以应用身份发消息（用于回复和回传固件）
+   - 上传文件（`im:resource`，用于发送 `.hex` / `.bin`）
+   - 获取通讯录基本信息（可选，用于显示姓名）
+4. **事件订阅**：「事件与回调」中选择 **使用长连接接收事件**，添加事件 **接收消息 v2.0**（`im.message.receive_v1`）。
+   > 注意：必须先在本机点击「启动监听」，再到后台保存长连接设置，否则保存会失败。
+5. **可用范围**：「应用发布」→「可用范围」中加入需要使用机器人的同事。陌生人不在可用范围内，就找不到这个机器人。
+6. **创建版本并发布**：每次修改权限或事件后都要重新创建版本、申请发布，新配置才会生效。
+
+> 同一个飞书应用同一时间只能有一台电脑处于长连接监听状态。
+
+---
+
+## 六、日常使用
+
+### 在飞书里发需求
+
+| 发送内容 | 结果 |
 |---|---|
-| `project-manager.mjs` | 网页控制台服务（`127.0.0.1:3456`） |
-| `feishu-bridge.mjs` | 飞书长连接监听、白名单/审批、项目路由与串行队列 |
-| `run-cursor-agent.mjs` | Cursor CLI 包装脚本（自动找最新版 + 按项目复用会话） |
-| `start-project-manager.cmd` | 控制台快捷启动脚本 |
-| `start-feishu-bridge.cmd` | 单独启动飞书监听脚本 |
-| `start-hub.cmd` | `agent-autoloop` CLI 快捷入口 |
-| `feishu-bridge.log` | 飞书监听运行日志 |
-| `agent-autoloop\agent-autoloop-main\` | 已内置的 `agent-autoloop` 开源中台源码（离线可用，无需联网拉取） |
-| `feishu-firmware-autoloop.md` | 早期搭建过程与踩坑记录 |
+| `ping` | 回复「桥接正常」，用于测试连接 |
+| 含项目名或别名 + 修改动作的句子，例如 `帮我修改一下项目A里面，主页时间默认值改成2026年` | 进入项目A的修改流程，完成后回传报告和固件 |
+| 只有修改动作、没有项目名 | 如果只配置了一个项目，默认使用它；否则会提示你写明项目 |
+| 闲聊，例如「你好」 | 提示如何提需求，不会启动 Agent，不消耗 Token |
 
-### 运行配置目录：`C:\Users\Admin\.agent-autoloop\`
-| 文件 | 说明 |
-|---|---|
-| `config.json` | 中台地址与认证密钥 |
-| `projects.json` | 项目清单（由控制台自动维护） |
-| `rules.json` | 中台调度规则与 Agent 命令配置 |
-| `sessions.json` | 各项目对应的 Cursor CLI `chatId` |
-| `bridge-config.json` | 已授权成员白名单、姓名备注与待审批列表 |
+**关键词说明**：只有包含「修改、更改、改成、改为、调整、设置、需求、帮我、去掉、增加、添加、修复、优化、换成、更新、把」等词的消息才会被当作修改需求。
 
----
+### 排队
 
-## 六、注意事项与后续可优化方向
+- 同一项目正在修改时，新需求会立即回复「已加入等待队列（前方还有 N 条）」。
+- 前一条完成后，机器人会自动通知「开始处理你排队的需求」并继续。
+- 不同项目之间互不影响。
 
-- **本机依赖**：本系统运行在当前电脑上，需保持电脑开机与网络连接；同一飞书应用（`F2-BOT`）同时只能有一个长连接监听者。
-- **安全边界**：控制台仅监听 `127.0.0.1`（外部无法访问）；白名单是唯一调用门禁，请仅批准可信同事。
-- **后续可增强**：
-  1. 强制 AI 默认切新分支提交（如 `bot/日期-需求`），避免直接推送主分支；
-  2. 支持飞书发送图片/报错截图给 AI 分析；
-  3. 支持在飞书里发 `状态` / `取消` 指令查看进度或中途打断任务。
+### 回传内容
+
+每次修改完成后，飞书会收到：
+
+1. 改动报告：提需求人、需求原文、改动的文件和行、BEFORE → AFTER 版本号、diff 摘要、是否推送远程、编译结果与产物路径
+2. 生成的 `.hex` 和 `.bin` 文件
 
 ---
 
-## 七、开源协议与作者信息
+## 七、项目配置说明
 
-- **作者**：庄钊桦
-- **开源协议**：本项目遵循 [MIT License](https://opensource.org/licenses/MIT) 协议开源。
+在控制台「新增 / 编辑项目」中填写：
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| 项目标识 | 是 | 小写字母、数字、短横线，如 `a`、`stm32-ui`。决定事件类型 `firmware.<标识>` 与会话归属 |
+| 项目名称 | 是 | 飞书里说这个名字即可路由到该项目 |
+| 别名 | 否 | 逗号分隔，如 `app,主页,屏幕` |
+| 本机路径 | 是 | 本地仓库根目录，必须已存在。新项目可先用「克隆到本机路径」 |
+| Git 链接 | 否 | SSH 或 HTTPS 地址。可一键克隆到本机路径，或绑定为本地仓库的 `origin` |
+| 项目补充说明 | 否 | 自由文本，AI 首次执行时会读取。建议写明：编译工具链（Keil / GCC / CMake）、编译命令或脚本位置、`.hex` / `.bin` 产物路径、代码位置线索、禁止事项（如禁止烧录） |
+
+示例补充说明：
 
 ```text
-MIT License
-
-Copyright (c) 2026 庄钊桦
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+- 工具链：GCC + CMake
+- 编译命令：cmake --preset ninja-gcc && cmake --build --preset ninja-gcc
+- 产物路径：build/bin/APP_HRM.hex, build/bin/APP_HRM.bin
+- 代码线索：版本号在 app/ui/src/ui_pages.c；主页 UI 在 app/ui/src 下
+- 禁止：不要执行 scripts/build_and_flash.ps1（会调用 J-Link 烧录）
 ```
+
+保存后规则立即生效。删除项目会同时删除对应规则。
+
+---
+
+## 八、成员权限与审批
+
+1. 陌生同事给机器人发消息 → 收到「尚未开通权限」的回复，申请进入控制台「待审批申请」。
+2. 管理员在控制台填写该同事的姓名，点击 **通过** → 加入白名单，并自动通过飞书通知对方。
+3. 已授权成员可在「已授权成员」里随时 **移除**。
+4. 拒绝申请只会从待审批列表中移除，不会对外发送任何消息。
+
+> 同一个人在不同飞书应用下的 `open_id` 不同。授权的是当前机器人的 `open_id`，换一个机器人需要重新审批。
+
+---
+
+## 九、目录结构与配置文件
+
+### 仓库目录（可提交到 Git）
+
+```text
+AI-BOT/
+├─ readme.md                     本说明
+├─ LICENSE                       MIT 许可证
+├─ setup.ps1                     安装与环境检查脚本
+├─ config.example.json           配置模板
+├─ start-console.cmd             启动控制台
+├─ start-bridge.cmd              单独启动飞书监听（一般不需要）
+├─ start-hub.cmd                 中台命令行入口
+├─ console/server.mjs            控制台服务
+├─ bridge/feishu-bridge.mjs      飞书监听与排队
+├─ agent/run-cursor-agent.mjs    Cursor CLI 包装（专属会话）
+├─ lib/config.mjs                路径与配置读取
+├─ lib/hub-sync.mjs              项目 → 中台规则同步
+├─ agent-autoloop/               agent-autoloop 中台源码（MIT，已内置）
+└─ docs/feishu-firmware-autoloop.md   早期搭建过程与踩坑记录
+```
+
+### 本机运行数据（已被 `.gitignore` 排除）
+
+| 文件 | 内容 |
+|---|---|
+| `config.json` | 本机路径：node、lark-cli 入口、控制台端口。由 `setup.ps1` 生成 |
+| `data/projects.json` | 项目清单（路径、补充说明等） |
+| `data/bridge-config.json` | 已授权成员、姓名备注、待审批列表 |
+| `data/sessions.json` | 每个项目的 Cursor CLI 会话 ID |
+| `data/feishu-bridge.log` | 飞书监听日志（含 open_id） |
+
+### 中台目录（由 agent-autoloop 管理）
+
+| 路径 | 内容 |
+|---|---|
+| `~/.agent-autoloop/app` | 中台程序（由仓库复制而来） |
+| `~/.agent-autoloop/config.json` | 中台地址与密钥。**不要提交** |
+| `~/.agent-autoloop/rules.json` | 中台规则。固件规则由 `lib/hub-sync.mjs` 根据 `projects.json` 自动生成，请勿手改 |
+| `~/.agent-autoloop/hub.db` | 事件日志数据库 |
+
+---
+
+## 十、运维与排障
+
+### 常用操作
+
+| 操作 | 方法 |
+|---|---|
+| 启动控制台 | 双击 `start-console.cmd` |
+| 启动 / 停止监听 | 控制台「启动监听 / 停止监听」 |
+| 查看监听日志 | 控制台日志框，或打开 `data\feishu-bridge.log` |
+| 重置某项目的会话 | 控制台项目列表「重置会话」 |
+| 检查中台规则 | `start-hub.cmd check` |
+| 查看中台状态 | `start-hub.cmd status` |
+| 重新检查环境 | `setup.ps1 -CheckOnly` |
+| 手动同步规则 | `node lib\hub-sync.mjs` |
+
+### 常见问题
+
+| 现象 | 原因与处理 |
+|---|---|
+| 控制台显示中台「离线」 | 中台服务未运行。执行 `start-hub.cmd status`，必要时 `start-hub.cmd service install` 或手动 `start-hub.cmd up` |
+| 监听启动后立即退出，日志里有 `Cannot find module ... run.js` | `config.json` 里的 `larkRunJs` 路径不对。改为正确的 lark-cli `scripts\run.js` 路径 |
+| 飞书发消息没有任何回复 | 确认：监听为运行中；应用已发布且在可用范围内；事件订阅为长连接且已添加 `im.message.receive_v1`。日志里出现 `pending approval sender` 说明需要审批 |
+| 日志出现 `access denied ... application:application:self_manage` | 这是 lark-cli 的控制台预检提示，不影响收消息，可忽略 |
+| 发了需求但提示「项目不存在」或规则被跳过 | 检查项目的本机路径是否存在；控制台保存时会提示被跳过的项目 |
+| 任务卡在「排队」 | 同项目前一条还未完成。查看 `start-hub.cmd status` 或中台的运行记录 |
+| 编译失败 | 在本机手动执行补充说明里的编译命令排查；必要时补充工具链信息 |
+| 报「Node 或仓库路径包含空格」 | 仓库或 Node 安装路径含空格。把仓库放到不含空格的路径下 |
+
+---
+
+## 十一、安全说明与已知限制
+
+**安全说明**
+
+- 控制台和中台只监听 `127.0.0.1`，外部网络无法直接访问。但控制台本身**没有登录认证**，同一台电脑上的其他程序或用户也能调用。
+- 唯一的访问门禁是飞书白名单。请只批准可信的同事。
+- Cursor CLI 以 `--yolo` 运行（自动执行命令）。提示词中已写明「不烧录、不推送到新 remote、不修改仓库外文件」，但提示词是软约束，不是系统级隔离。
+- 不要把 `config.json`、`data/`、`~/.agent-autoloop/config.json` 提交到 Git，它们包含本机路径、密钥或同事的 open_id。
+
+**已知限制**
+
+- 只能在本机运行。电脑关机、休眠或断网期间，机器人不可用。
+- 只支持飞书单聊，不支持群聊、图片和文件消息。
+- 没有自动切分支功能：AI 会直接在当前分支提交，有远程仓库时会直接推送。
+- 没有中途取消任务的指令，也没有进度播报。
+- 只在 Windows 上验证过。
+
+**后续可优化方向**
+
+1. 让 AI 默认切换到新分支提交（如 `bot/日期-需求`），而不是直接提交当前分支。
+2. 支持飞书发送图片或报错截图给 AI 分析。
+3. 支持在飞书发送「状态」「取消」指令，查看进度或中途停止。
+4. 控制台加登录认证。
+
+---
+
+## 十二、第三方组件与许可证
+
+| 组件 | 来源 | 许可证 |
+|---|---|---|
+| agent-autoloop | https://github.com/KKKKhazix/agent-autoloop （源码已内置于 `agent-autoloop/agent-autoloop-main`，版权：数字生命卡兹克） | MIT |
+| Cursor CLI | https://cursor.com/ | 以 Cursor 官方条款为准 |
+| lark-cli（`@larksuite/cli`） | https://www.npmjs.com/package/@larksuite/cli | MIT（以官方包为准） |
+
+本项目（F2-BOT 自动化脚本、控制台、桥接与安装脚本）：**Copyright (c) 2026 庄钊桦，遵循 [MIT License](LICENSE)。**

@@ -1,27 +1,25 @@
+// 飞书消息桥接：订阅 F2-BOT 的消息，做白名单 / 审批、项目路由、按项目串行排队，然后投递给 agent-autoloop 中台。
 import { spawn } from 'node:child_process';
-import { readFileSync, writeFileSync, appendFileSync, existsSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { appendFileSync } from 'node:fs';
+import {
+  PROJECTS_FILE,
+  BRIDGE_CONFIG_FILE,
+  BRIDGE_LOG_FILE,
+  readJson,
+  writeJson,
+  hubConnection,
+  larkRunScript,
+  nodeExecutable,
+} from '../lib/config.mjs';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const home = process.env.USERPROFILE || process.env.HOME;
-const AUTOLOOP_ROOT = path.join(home, '.agent-autoloop');
-const config = JSON.parse(readFileSync(path.join(AUTOLOOP_ROOT, 'config.json'), 'utf8'));
-const projectsFile = path.join(AUTOLOOP_ROOT, 'projects.json');
-const bridgeConfigFile = path.join(AUTOLOOP_ROOT, 'bridge-config.json');
+const HUB = hubConnection();
+const LARK_RUN = larkRunScript();
+const NODE = nodeExecutable();
 
-const BASE_URL = config.url;
-const HUB_URL = `${BASE_URL}/v1/events`;
-const SOURCE_KEY = config.source.key;
-const OWNER_KEY = config.owner;
-const LARK_RUN = 'C:\\Users\\Admin\\.workbuddy\\binaries\\node\\cli-connector-packages\\node_modules\\@larksuite\\cli\\scripts\\run.js';
-const DEFAULT_OWNER = 'ou_7763e1f1d61ef43e86ffc35ade0f0df7';
-const LOG_FILE = path.join(here, 'feishu-bridge.log');
-
-// 按项目维护串行队列：同一项目若正在修改，后续需求在队列里等待，前一条跑完再发下一条
-const projectQueues = new Map(); // key -> Array<object>
-const projectActive = new Set(); // 正在执行的项目 key
-const pendingReplyCooldown = new Map(); // open_id -> timestamp，防止未审批用户刷屏重复回复
+// 同一项目的需求进入串行队列；不同项目互不阻塞
+const projectQueues = new Map(); // key -> Array<item>
+const projectActive = new Set(); // 正在处理的项目 key
+const pendingReplyCooldown = new Map(); // open_id -> timestamp，防止未审批用户刷屏
 
 let currentChild = null;
 let restartTimer = null;
@@ -29,51 +27,35 @@ let stopping = false;
 
 function log(...parts) {
   const line = `[${new Date().toISOString()}] ${parts.join(' ')}\n`;
-  appendFileSync(LOG_FILE, line);
+  appendFileSync(BRIDGE_LOG_FILE, line);
   process.stdout.write(line);
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function loadProjects() {
-  try {
-    return JSON.parse(readFileSync(projectsFile, 'utf8'));
-  } catch (err) {
-    log('failed to read projects.json', String(err));
-    return {};
-  }
+  return readJson(PROJECTS_FILE, {});
 }
 
 function loadBridgeConfig() {
-  const base = { allowedOpenIds: [], users: {}, pending: {} };
-  if (existsSync(bridgeConfigFile)) {
-    try {
-      const cfg = JSON.parse(readFileSync(bridgeConfigFile, 'utf8'));
-      return {
-        allowedOpenIds: Array.isArray(cfg.allowedOpenIds) ? cfg.allowedOpenIds : [],
-        users: cfg.users && typeof cfg.users === 'object' ? cfg.users : {},
-        pending: cfg.pending && typeof cfg.pending === 'object' ? cfg.pending : {},
-      };
-    } catch (err) {
-      log('failed to read bridge-config.json', String(err));
-    }
-  }
-  return base;
+  const cfg = readJson(BRIDGE_CONFIG_FILE, {});
+  return {
+    allowedOpenIds: Array.isArray(cfg.allowedOpenIds) ? cfg.allowedOpenIds : [],
+    users: cfg.users && typeof cfg.users === 'object' ? cfg.users : {},
+    pending: cfg.pending && typeof cfg.pending === 'object' ? cfg.pending : {},
+  };
 }
 
 function saveBridgeConfig(cfg) {
-  try {
-    writeFileSync(bridgeConfigFile, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
-  } catch (err) {
-    log('failed to write bridge-config.json', String(err));
-  }
+  writeJson(BRIDGE_CONFIG_FILE, cfg);
 }
 
 function loadAllowedSenders() {
   const cfg = loadBridgeConfig();
-  const set = new Set((process.env.FEISHU_ALLOWED || DEFAULT_OWNER).split(',').map((s) => s.trim()).filter(Boolean));
-  for (const id of cfg.allowedOpenIds) {
-    if (String(id).trim()) set.add(String(id).trim());
+  const set = new Set(cfg.allowedOpenIds.map((id) => String(id).trim()).filter(Boolean));
+  // 可选：环境变量临时追加白名单（逗号分隔）
+  for (const id of (process.env.FEISHU_ALLOWED || '').split(',')) {
+    if (id.trim()) set.add(id.trim());
   }
   return { set, cfg };
 }
@@ -95,8 +77,8 @@ function recordPendingUser(openId, text) {
 async function replyText(userId, text) {
   const args = [LARK_RUN, 'im', '+messages-send', '--as', 'bot', '--user-id', userId, '--text', text];
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-    child.stderr.on('data', (c) => log('reply stderr', String(c).trim()));
+    const child = spawn(NODE, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    child.stderr.on('data', (chunk) => log('reply stderr', String(chunk).trim()));
     child.on('close', (code) => {
       log('reply sent', code);
       resolve();
@@ -117,25 +99,25 @@ function detectProject(text, projects) {
 }
 
 async function fetchHubState() {
-  const res = await fetch(`${BASE_URL}/v1/state`, {
-    headers: { Authorization: `Bearer ${OWNER_KEY}` },
+  const res = await fetch(`${HUB.url}/v1/state`, {
+    headers: { Authorization: `Bearer ${HUB.ownerKey}` },
   });
   if (!res.ok) throw new Error(`GET /v1/state HTTP ${res.status}`);
   return res.json();
 }
 
-// 查询某规则在中台里是否还有正在跑或排队中的任务
+// 查询某规则在中台里是否还有排队或执行中的任务
 async function getHubActiveSummary(ruleName) {
   try {
     const state = await fetchHubState();
     const active = (state.runs || []).filter(
-      (r) => r.rule === ruleName && ['queued', 'claimed', 'unknown'].includes(r.state)
+      (run) => run.rule === ruleName && ['queued', 'claimed', 'unknown'].includes(run.state)
     );
     if (!active.length) return null;
     const summary = active[0]?.events?.[0]?.summary || active[0]?.summary || '上一条任务';
     return { count: active.length, summary };
-  } catch (err) {
-    log('check hub state failed', String(err));
+  } catch (error) {
+    log('check hub state failed', String(error));
     return null;
   }
 }
@@ -154,7 +136,7 @@ async function submitToHub(item) {
   const { key, project, event, text, senderName } = item;
   const body = {
     id: event.message_id,
-    type: project.eventType,
+    type: project.eventType || `firmware.${key}`,
     subject: `project:${key}`,
     summary: text.slice(0, 200),
     detail: JSON.stringify({
@@ -175,16 +157,16 @@ async function submitToHub(item) {
   };
 
   try {
-    const res = await fetch(HUB_URL, {
+    const res = await fetch(`${HUB.url}/v1/events`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${SOURCE_KEY}`,
+        Authorization: `Bearer ${HUB.sourceKey}`,
       },
       body: JSON.stringify(body),
     });
     const out = await res.text();
-    log('posted', event.message_id, project.eventType, res.status, out);
+    log('posted', event.message_id, body.type, res.status, out);
     if (!res.ok) {
       await replyText(event.sender_id, `中台拒绝了该事件 (HTTP ${res.status})：${out}`);
       return false;
@@ -200,16 +182,14 @@ async function submitToHub(item) {
 async function drainProjectQueue(key) {
   if (projectActive.has(key)) return;
   projectActive.add(key);
-
   try {
     const queue = projectQueues.get(key) || [];
     while (queue.length > 0 && !stopping) {
       const item = queue[0];
       const ruleName = `固件需求-${item.project.name}`;
 
-      // 若中台此刻还在跑这个项目的任务（例如桥接刚重启前留下的），先等它结束
-      const existingBusy = await getHubActiveSummary(ruleName);
-      if (existingBusy) {
+      // 桥接刚重启时，中台里可能还有该项目未完成的任务，先等它结束
+      if (await getHubActiveSummary(ruleName)) {
         log('waiting existing hub run for', ruleName);
         await waitRuleIdle(ruleName);
       }
@@ -223,11 +203,10 @@ async function drainProjectQueue(key) {
 
       const ok = await submitToHub(item);
       if (ok) {
-        // 给中台一点时间完成入队，然后轮询直到本轮执行彻底结束，再放行下一条
+        // 给中台一点时间完成入队，再轮询直到本轮彻底结束
         await sleep(2500);
         await waitRuleIdle(ruleName);
       }
-
       queue.shift();
     }
   } finally {
@@ -288,12 +267,11 @@ async function postEvent(event) {
 
   const project = projects[key];
   const ruleName = `固件需求-${project.name}`;
-
   if (!projectQueues.has(key)) projectQueues.set(key, []);
   const queue = projectQueues.get(key);
 
-  // 去重：飞书重推同一条 message_id 时不重复入队
-  if (queue.some((q) => q.event.message_id === event.message_id)) {
+  // 飞书重推同一条消息时不重复入队
+  if (queue.some((item) => item.event.message_id === event.message_id)) {
     log('duplicate message in queue', event.message_id);
     return;
   }
@@ -324,7 +302,7 @@ async function postEvent(event) {
 function start() {
   if (stopping) return;
   log('starting lark-cli event consumer');
-  const child = spawn(process.execPath, [LARK_RUN, 'event', 'consume', 'im.message.receive_v1', '--as', 'bot'], {
+  const child = spawn(NODE, [LARK_RUN, 'event', 'consume', 'im.message.receive_v1', '--as', 'bot'], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -369,6 +347,12 @@ function shutdown() {
   setTimeout(() => process.exit(0), 200);
 }
 
+if (!HUB) {
+  log('中台未初始化（找不到 ~/.agent-autoloop/config.json），请先运行 setup.ps1');
+  process.exit(1);
+}
+
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+log('feishu-bridge started');
 start();
