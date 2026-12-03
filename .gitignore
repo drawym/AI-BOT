@@ -1,0 +1,11 @@
+# 运行时日志（含同事 open_id，不提交）
+*.log
+
+# 编译与临时产物
+build/
+node_modules/
+*.tmp
+
+# 系统文件
+Thumbs.db
+desktop.ini
